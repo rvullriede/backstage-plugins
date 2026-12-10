@@ -49,6 +49,24 @@ backend.add(import('@dweber019/backstage-plugin-api-docs-module-wsdl-backend'));
 backend.start();
 ```
 
+## Private imports
+
+Schemas imported by the WSDL are downloaded through the Backstage `UrlReader`, so imports hosted on a configured
+[integration](https://backstage.io/docs/integrations/) (for example a private GitLab) use its credentials.
+Hosts without an integration are downloaded without credentials.
+
+Relative `schemaLocation` and `location` values are resolved against the `backstage.io/managed-by-location` of the entity.
+If the definition lives in a subdirectory, for example when it is included with `$text: ./src/wsdl/address.wsdl`,
+add the `backstage.io/wsdl-definition-url` annotation. Its value is either a URL or a path relative to the managed-by-location:
+
+```yaml
+metadata:
+  annotations:
+    backstage.io/wsdl-definition-url: ./src/wsdl/address.wsdl
+```
+
+If you use the legacy `createRouter`, pass `urlReader` in its options.
+
 ## Development
 
 This plugin is based on the work of the [wsdl-viewer](https://github.com/tomi-vanek/wsdl-viewer) and uses

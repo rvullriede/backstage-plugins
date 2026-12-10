@@ -10,12 +10,34 @@ import {
 // @ts-ignore
 import SaxonJS from 'saxon-js';
 import styleSheet from '../stylesheet.sef.json';
-import { AuthService, DiscoveryService, LoggerService } from '@backstage/backend-plugin-api';
+import {
+  AuthService,
+  DiscoveryService,
+  LoggerService,
+  UrlReaderService,
+} from '@backstage/backend-plugin-api';
+import { NotAllowedError } from '@backstage/errors';
 
 const errorSchema = `<?xml version="1.0" encoding="UTF-8"?><Error>Could not download external schema!</Error>`;
 
-const downloadExternalSchema = async (uri: string, logger: LoggerService) => {
+export const ANNOTATION_WSDL_DEFINITION_URL =
+  'backstage.io/wsdl-definition-url';
+
+const downloadExternalSchema = async (
+  uri: string,
+  logger: LoggerService,
+  urlReader: UrlReaderService,
+) => {
   try {
+    try {
+      const response = await urlReader.readUrl(uri);
+      return (await response.buffer()).toString();
+    } catch (error) {
+      // Hosts without an integration are public, so plain fetch is enough.
+      if (!(error instanceof NotAllowedError)) {
+        throw error;
+      }
+    }
     const value = await fetch(uri);
     return await value.text();
   } catch {
@@ -42,13 +64,28 @@ const removePort = (uri: string) => {
 // are replaced by absolute ones that match the keys of the documentPool.
 const UNRESOLVED_LOCATION = 'urn:wsdl-viewer:unresolved-location';
 
-const getBaseUrl = (entity: ApiEntity) => {
+const getManagedByUrl = (entity: ApiEntity) => {
   const location = entity.metadata.annotations?.[ANNOTATION_LOCATION];
   if (!location) {
     return undefined;
   }
   const { type, target } = parseLocationRef(location);
   return type === 'url' ? target : undefined;
+};
+
+// The definition may live in a subdirectory of the file that registers the entity.
+const getBaseUrl = (entity: ApiEntity) => {
+  const managedByUrl = getManagedByUrl(entity);
+  const definitionUrl =
+    entity.metadata.annotations?.[ANNOTATION_WSDL_DEFINITION_URL];
+  if (!definitionUrl) {
+    return managedByUrl;
+  }
+  try {
+    return new URL(definitionUrl, managedByUrl).toString();
+  } catch {
+    return managedByUrl;
+  }
 };
 
 const resolveLocation = (
@@ -78,6 +115,7 @@ const recursiveDocumentPoolDownload = async (
   xml: string,
   baseUrl: string | undefined,
   logger: LoggerService,
+  urlReader: UrlReaderService,
   documentPool: { [name: string]: string } = {},
 ) => {
   const saxonDocument = await SaxonJS.getResource({ text: xml, type: 'xml' });
@@ -106,9 +144,10 @@ const recursiveDocumentPoolDownload = async (
   await Promise.all(
     [...schemaUrls].map(async schemaUrl => {
       const schemaXml = await recursiveDocumentPoolDownload(
-        await downloadExternalSchema(schemaUrl, logger),
+        await downloadExternalSchema(schemaUrl, logger, urlReader),
         schemaUrl,
         logger,
+        urlReader,
         documentPool,
       );
       documentPool[schemaUrl] = await SaxonJS.getResource({
@@ -125,12 +164,14 @@ const wsdlToHtml = async (
   xml: string,
   baseUrl: string | undefined,
   logger: LoggerService,
+  urlReader: UrlReaderService,
 ) => {
   const documentPool: { [name: string]: string } = {};
   const absoluteXml = await recursiveDocumentPoolDownload(
     xml,
     baseUrl,
     logger,
+    urlReader,
     documentPool,
   );
 
@@ -163,13 +204,14 @@ export interface RouterOptions {
   logger: LoggerService;
   discovery: DiscoveryService;
   auth: AuthService;
+  urlReader: UrlReaderService;
 }
 
 /** @public */
 export async function createRouter(
   options: RouterOptions,
 ): Promise<express.Router> {
-  const { logger, discovery, auth } = options;
+  const { logger, discovery, auth, urlReader } = options;
 
   const catalogClient = new CatalogClient({ discoveryApi: discovery });
 
@@ -194,6 +236,7 @@ export async function createRouter(
       apiEntity.spec.definition,
       getBaseUrl(apiEntity),
       entityLogger,
+      urlReader,
     );
     res.send(result);
   });
