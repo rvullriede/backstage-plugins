@@ -2,11 +2,17 @@ import express from 'express';
 import Router from 'express-promise-router';
 import fetch from 'cross-fetch';
 import { CatalogClient } from '@backstage/catalog-client';
-import { ApiEntity } from '@backstage/catalog-model';
+import {
+  ANNOTATION_LOCATION,
+  ApiEntity,
+  parseLocationRef,
+} from '@backstage/catalog-model';
 // @ts-ignore
 import SaxonJS from 'saxon-js';
 import styleSheet from '../stylesheet.sef.json';
 import { AuthService, DiscoveryService, LoggerService } from '@backstage/backend-plugin-api';
+
+const errorSchema = `<?xml version="1.0" encoding="UTF-8"?><Error>Could not download external schema!</Error>`;
 
 const downloadExternalSchema = async (uri: string, logger: LoggerService) => {
   try {
@@ -14,7 +20,7 @@ const downloadExternalSchema = async (uri: string, logger: LoggerService) => {
     return await value.text();
   } catch {
     logger.warn(`Error downloading schema for ${uri}`);
-    return `<?xml version="1.0" encoding="UTF-8"?><Error>Could not download external schema!</Error>`;
+    return errorSchema;
   }
 };
 
@@ -32,11 +38,49 @@ const removePort = (uri: string) => {
   return url.toString();
 };
 
+// The stylesheet resolves locations against its own base URI, so relative ones
+// are replaced by absolute ones that match the keys of the documentPool.
+const UNRESOLVED_LOCATION = 'urn:wsdl-viewer:unresolved-location';
+
+const getBaseUrl = (entity: ApiEntity) => {
+  const location = entity.metadata.annotations?.[ANNOTATION_LOCATION];
+  if (!location) {
+    return undefined;
+  }
+  const { type, target } = parseLocationRef(location);
+  return type === 'url' ? target : undefined;
+};
+
+const resolveLocation = (
+  location: string,
+  baseUrl: string | undefined,
+  logger: LoggerService,
+) => {
+  try {
+    return removePort(new URL(location, baseUrl).toString());
+  } catch {
+    logger.warn(`Skipping ${location} as it can't be resolved to a URL`);
+    return UNRESOLVED_LOCATION;
+  }
+};
+
+const replaceLocation = (xml: string, from: string, to: string) =>
+  xml.replace(
+    new RegExp(
+      `(location=)(["'])${from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\2`,
+      'gi',
+    ),
+    (_, attribute, quote) => `${attribute}${quote}${to}${quote}`,
+  );
+
+// Returns the document with all locations made absolute, imported documents are added to the pool.
 const recursiveDocumentPoolDownload = async (
-  saxonDocument: any,
+  xml: string,
+  baseUrl: string | undefined,
   logger: LoggerService,
   documentPool: { [name: string]: string } = {},
 ) => {
+  const saxonDocument = await SaxonJS.getResource({ text: xml, type: 'xml' });
   const schemaURIs: Array<{ value: string }> =
     SaxonJS.XPath.evaluate(
       "//*[local-name() = 'import'][@location]/@location|//*[@schemaLocation]/@schemaLocation",
@@ -44,34 +88,51 @@ const recursiveDocumentPoolDownload = async (
       { resultForm: 'array' },
     ) || [];
 
-  if (schemaURIs.length > 0) {
-    const externalSchemas = await Promise.all(
-      schemaURIs.map(async schemaURI =>
-        SaxonJS.getResource({
-          text: await downloadExternalSchema(schemaURI.value, logger),
-          type: 'xml',
-        }),
-      ),
-    );
+  let absoluteXml = xml;
+  const schemaUrls = new Set<string>();
+  schemaURIs.forEach(({ value }) => {
+    const schemaUrl = resolveLocation(value, baseUrl, logger);
+    absoluteXml = replaceLocation(absoluteXml, value, schemaUrl);
+    schemaUrls.add(schemaUrl);
+  });
 
-    for (let i = 0; i < externalSchemas.length; i++) {
-      documentPool[removePort(schemaURIs[i].value)] = externalSchemas[i];
-    }
-
-    await Promise.all(
-      externalSchemas.map(async (document: any) =>
-        recursiveDocumentPoolDownload(document, logger, documentPool),
-      ),
-    );
+  if (schemaUrls.delete(UNRESOLVED_LOCATION)) {
+    documentPool[UNRESOLVED_LOCATION] = await SaxonJS.getResource({
+      text: errorSchema,
+      type: 'xml',
+    });
   }
 
-  return documentPool;
+  await Promise.all(
+    [...schemaUrls].map(async schemaUrl => {
+      const schemaXml = await recursiveDocumentPoolDownload(
+        await downloadExternalSchema(schemaUrl, logger),
+        schemaUrl,
+        logger,
+        documentPool,
+      );
+      documentPool[schemaUrl] = await SaxonJS.getResource({
+        text: schemaXml,
+        type: 'xml',
+      });
+    }),
+  );
+
+  return absoluteXml;
 };
 
-const wsdlToHtml = async (xml: string, logger: LoggerService) => {
-  const saxonDocument = await SaxonJS.getResource({ text: xml, type: 'xml' });
-  const documentPool: { [name: string]: string } =
-    await recursiveDocumentPoolDownload(saxonDocument, logger);
+const wsdlToHtml = async (
+  xml: string,
+  baseUrl: string | undefined,
+  logger: LoggerService,
+) => {
+  const documentPool: { [name: string]: string } = {};
+  const absoluteXml = await recursiveDocumentPoolDownload(
+    xml,
+    baseUrl,
+    logger,
+    documentPool,
+  );
 
   const schemaURIs = Object.keys(documentPool);
   if (schemaURIs.length > 0) {
@@ -88,7 +149,7 @@ const wsdlToHtml = async (xml: string, logger: LoggerService) => {
   return SaxonJS.transform(
     {
       stylesheetText: JSON.stringify(styleSheet),
-      sourceText: xml,
+      sourceText: absoluteXml,
       sourceBaseURI: 'https://backstage.io', // Needs to be set to anything
       documentPool: documentPool,
       destination: 'serialized',
@@ -129,7 +190,11 @@ export async function createRouter(
     const apiEntity = (await catalogClient.getEntityByRef(entityRef, {
       token,
     })) as ApiEntity;
-    const result = await wsdlToHtml(apiEntity.spec.definition, entityLogger);
+    const result = await wsdlToHtml(
+      apiEntity.spec.definition,
+      getBaseUrl(apiEntity),
+      entityLogger,
+    );
     res.send(result);
   });
 
